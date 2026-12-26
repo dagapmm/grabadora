@@ -20,7 +20,12 @@ header span{font-size:12px;font-weight:700}
 #lcd{background:#14201a;color:#a8e6b0;border:7px solid #34383d;border-radius:10px;padding:10px;font-family:"Courier New",monospace;font-weight:700}
 .fila{display:flex;justify-content:space-between}
 #tiempo{font-size:44px;text-align:center;letter-spacing:2px;margin:6px 0}
-#vu{height:10px;background:#23362a}
+#vu{height:10px;background:#23362a;position:relative}
+#marca{position:absolute;top:-3px;bottom:-3px;width:3px;background:#ffb020}
+.aj{display:flex;gap:10px;margin-top:12px;font-size:13px;font-weight:700}.aj label{flex:1}
+select{width:100%;min-height:44px;font-size:16px;border-radius:8px;margin-top:4px}
+.botones button.sel{outline:3px solid #2f9e55}
+#lista[hidden]{display:none}
 #nivel{height:100%;width:0;background:#a8e6b0}
 #msg{font-size:13px;margin-top:8px;min-height:34px}
 .botones{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
@@ -40,10 +45,17 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
  <section id="lcd">
   <div class="fila"><span id="estado">LISTO</span><span id="bloque">INT 000</span></div>
   <div id="tiempo">00:00:00</div>
-  <div id="vu"><div id="nivel"></div></div>
+  <div id="vu"><div id="nivel"></div><i id="marca"></i></div>
+  <div class="fila"><span id="frags">FRAG 000</span><span id="db">-- dB</span></div>
   <div id="msg" role="status">Pulsa Grabar y permite el micrófono.</div>
  </section>
+ <div class="aj">
+  <label>Sensibilidad VAS<select id="sens"><option value="-24">1 (baja)</option><option value="-32">2</option><option value="-40" selected>3</option><option value="-48">4</option><option value="-56">5 (alta)</option></select></label>
+  <label>Silencio para cerrar<select id="espera"><option value="0.5">0,5 s</option><option value="1" selected>1 s</option><option value="2">2 s</option><option value="3">3 s</option></select></label>
+ </div>
  <div class="botones">
+  <button id="mo" class="sel">Audio original</button>
+  <button id="mv" disabled>Audio VAS</button>
   <button id="rec">● Grabar</button>
   <button id="stop" disabled>■ Detener</button>
   <button id="play" disabled>▶ Reproducir</button>
@@ -56,6 +68,8 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
 <script>
 const $=id=>document.getElementById(id), audio=$('audio');
 let rec,stream,ctx,timer,lock,db,blob,url,chunks=[],estado='idle';
+let proc,fuente,sr=48000,pre=[],pend=[],vas=[],lote=[],activo=false,silencio=0,frags=0,nlote=0;
+let modo='o',blobV,urlV,gO=false,gV=false;
 let ms=0,ultimo=0,cortes=new Set(),guardado=true,mime='',falloDB=false;
 
 const msg=t=>$('msg').textContent=t;
@@ -81,13 +95,16 @@ function escribir(almacen,valor,clave){
  }catch(e){falloDB=true}
 }
 const leer=(a,m,k)=>new Promise((ok,no)=>{const r=db.transaction(a).objectStore(a)[m](k);r.onsuccess=()=>ok(r.result);r.onerror=no});
-const meta=()=>escribir('meta',{ms,mime,cortes:[...cortes],guardado},'s');
+const meta=()=>escribir('meta',{ms,mime,cortes:[...cortes],guardado,sr,frags},'s');
 
 function botones(){
  const g=estado==='rec', libre=estado==='idle';
  $('rec').disabled=!libre;
  $('stop').disabled=!g;
- $('play').disabled=$('save').disabled=!libre||!blob;
+ $('play').disabled=$('save').disabled=$('mo').disabled=!libre||!blob;
+ $('mv').disabled=!libre||!blobV;
+ $('mo').classList.toggle('sel',modo==='o');$('mv').classList.toggle('sel',modo==='v');
+ $('lista').hidden=modo==='v';
  $('app').classList.toggle('on',g);
 }
 
@@ -137,7 +154,14 @@ async function grabar(){
   mime=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
   rec=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:128000}:{});
   await abrir;
-  chunks=[];cortes=new Set();ms=0;blob=null;guardado=false;
+  chunks=[];cortes=new Set();ms=0;blob=blobV=null;guardado=gO=gV=false;
+  pre=[];pend=[];vas=[];lote=[];activo=false;silencio=0;frags=0;nlote=0;modo='o';
+  audio.removeAttribute('src');$('frags').textContent='FRAG 000';
+  sr=ctx.sampleRate;
+  fuente=ctx.createMediaStreamSource(stream);
+  proc=ctx.createScriptProcessor(2048,1,1);
+  proc.onaudioprocess=e=>analizar(e.inputBuffer.getChannelData(0));
+  fuente.connect(proc);proc.connect(ctx.destination); // salida muda
   $('lista').textContent='';
   if(db){const t=db.transaction(['audio','meta'],'readwrite');t.objectStore('audio').clear();t.objectStore('meta').clear()}
   rec.ondataavailable=async e=>{
@@ -156,7 +180,7 @@ async function grabar(){
   estado='rec';ultimo=Date.now();botones();
   $('estado').textContent='● GRABANDO';
   msg(falloDB?'Grabando sin copia de seguridad. No cierres la página.':'Grabando. No bloquees el iPhone.');
-  medir();despierto();
+  despierto();
   let vueltas=0;
   timer=setInterval(()=>{avanzar();pintar();if(++vueltas%10===0)meta()},100);
  }catch(e){
@@ -169,17 +193,62 @@ async function grabar(){
  }
 }
 
-function medir(){
- const an=ctx.createAnalyser();an.fftSize=1024;
- ctx.createMediaStreamSource(stream).connect(an); // no se conecta a los altavoces
- const d=new Uint8Array(an.fftSize);
- (function f(){
-  if(estado!=='rec'){$('nivel').style.width=0;return}
-  an.getByteTimeDomainData(d);
-  let p=0;for(const v of d)p=Math.max(p,Math.abs(v-128));
-  $('nivel').style.width=Math.min(100,p/128*140)+'%';
-  requestAnimationFrame(f);
- })();
+/* VAS: analiza bloques de unas centésimas y guarda solo los que tienen sonido */
+const pct=d=>Math.max(0,Math.min(100,(d+70)/70*100));
+const marcar=()=>$('marca').style.left=pct(+$('sens').value)+'%';
+function analizar(x){
+ if(estado!=='rec')return;
+ let media=0,suma=0;
+ for(const v of x)media+=v;
+ media/=x.length;
+ for(const v of x)suma+=(v-media)**2;
+ const db=20*Math.log10(Math.sqrt(suma/x.length)+1e-9);
+ const pcm=Int16Array.from(x,v=>Math.max(-1,Math.min(1,v))*32767);
+ const margen=Math.ceil(.5*sr/x.length); // medio segundo
+ if(db>+$('sens').value){
+  if(!activo){activo=true;frags++;anadir(pre);pre=[]}
+  anadir([...pend,pcm]);pend=[];silencio=0;
+ }else if(activo){
+  pend.push(pcm);silencio+=x.length/sr;
+  if(silencio>=+$('espera').value)cerrar();
+ }else{
+  pre.push(pcm);if(pre.length>margen)pre.shift();
+ }
+ $('nivel').style.width=pct(db)+'%';
+ $('db').textContent=Math.max(-90,Math.round(db))+' dB';
+ $('frags').textContent=(activo?'● ':'')+'FRAG '+String(frags).padStart(3,'0');
+}
+function anadir(b){vas.push(...b);lote.push(...b);if(lote.length>=24)volcar()}
+function cerrar(){
+ if(activo){
+  const margen=Math.ceil(.5*sr/2048);
+  anadir(pend.slice(0,margen));
+  pre=pend.slice(margen).slice(-margen);
+  pend=[];activo=false;silencio=0;
+ }
+ volcar();
+}
+function volcar(){
+ if(!lote.length)return;
+ const t=new Int16Array(lote.reduce((n,b)=>n+b.length,0));
+ let p=0;for(const b of lote){t.set(b,p);p+=b.length}
+ lote=[];escribir('meta',t.buffer,nlote++);
+}
+function wav(partes){
+ const n=partes.reduce((t,b)=>t+b.byteLength,0), h=new DataView(new ArrayBuffer(44));
+ const txt=(p,t)=>[...t].forEach((c,i)=>h.setUint8(p+i,c.charCodeAt(0)));
+ txt(0,'RIFF');h.setUint32(4,36+n,true);txt(8,'WAVEfmt ');
+ h.setUint32(16,16,true);h.setUint16(20,1,true);h.setUint16(22,1,true);
+ h.setUint32(24,sr,true);h.setUint32(28,sr*2,true);h.setUint16(32,2,true);h.setUint16(34,16,true);
+ txt(36,'data');h.setUint32(40,n,true);
+ return new Blob([h,...partes],{type:'audio/wav'});
+}
+function ponerModo(m){
+ audio.pause();
+ modo=m==='v'&&blobV?'v':'o';
+ audio.src=modo==='v'?urlV:url;
+ $('tiempo').textContent=hms(ms/1000);
+ botones();
 }
 
 function detener(){
@@ -191,14 +260,20 @@ function detener(){
 function preparar(){
  blob=new Blob(chunks,{type:mime||'audio/mp4'});
  if(url)URL.revokeObjectURL(url);
- url=URL.createObjectURL(blob);audio.src=url;
+ url=URL.createObjectURL(blob);
+ if(urlV)URL.revokeObjectURL(urlV);
+ blobV=vas.length?wav(vas):null;
+ urlV=blobV?URL.createObjectURL(blobV):null;
+ $('frags').textContent='FRAG '+String(frags).padStart(3,'0');
+ ponerModo('o');
 }
 function terminar(){
  if(estado==='idle')return;
  if(estado==='rec'){avanzar();clearInterval(timer)}
  estado='idle';
+ proc.onaudioprocess=null;cerrar();fuente.disconnect();proc.disconnect();
  stream.getTracks().forEach(t=>t.stop());ctx.close();lock?.release().catch(()=>{});
- if(chunks.length){preparar();msg('Sesión lista. Guarda el audio para conservarlo.')}
+ if(chunks.length){preparar();msg(blobV?'Sesión lista. Guarda los dos audios.':'VAS sin fragmentos: prueba más sensibilidad. El original está disponible.')}
  else msg('No se capturó audio.');
  $('estado').textContent='LISTO';
  botones();pintar();meta();
@@ -210,27 +285,34 @@ function reproducir(){
 }
 function saltar(i){
  if(estado!=='idle'||!blob)return;
+ if(modo!=='o')ponerModo('o');
  audio.currentTime=i*10;reproducir();if(audio.paused)audio.play();
 }
 audio.onplay=()=>{$('play').textContent='❚❚ Pausa';$('estado').textContent='▶ PLAY'};
 audio.onpause=()=>{$('play').textContent='▶ Reproducir';$('estado').textContent='LISTO'};
 audio.ontimeupdate=()=>{
  if(estado!=='idle')return;
+ if(modo==='v'){$('tiempo').textContent=hms(audio.currentTime);return}
  const i=audio.currentTime/10|0;
  $('tiempo').textContent=hms(audio.currentTime);$('bloque').textContent='INT '+num(i);
  [...$('lista').children].forEach((li,j)=>li.firstChild.classList.toggle('act',i===j));
 };
 
 async function guardar(){
- const nombre=`sesion-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.${mime.includes('webm')?'webm':'m4a'}`;
- const archivo=new File([blob],nombre,{type:blob.type});
+ const v=modo==='v', datos=v?blobV:blob;
+ const ext=v?'wav':mime.includes('webm')?'webm':'m4a';
+ const nombre=`${v?'vas':'original'}-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.${ext}`;
+ const archivo=new File([datos],nombre,{type:datos.type});
  try{
   if(navigator.canShare?.({files:[archivo]}))await navigator.share({files:[archivo]});
-  else{const a=document.createElement('a');a.href=url;a.download=nombre;a.click()}
-  guardado=true;meta();
+  else{const a=document.createElement('a');a.href=v?urlV:url;a.download=nombre;a.click()}
+  if(v)gV=true;else gO=true;
+  guardado=gO&&(gV||!blobV);meta();
  }catch(e){if(e.name!=='AbortError')msg('No se pudo guardar: '+e.message)}
 }
 
+$('mo').onclick=()=>ponerModo('o');$('mv').onclick=()=>ponerModo('v');
+$('sens').onchange=marcar;marcar();
 $('rec').onclick=grabar;$('stop').onclick=detener;$('play').onclick=reproducir;$('save').onclick=guardar;
 document.addEventListener('visibilitychange',()=>{
  if(estado!=='rec')return;
@@ -245,7 +327,8 @@ abrir.then(async()=>{
  if(!db)return;
  const m=await leer('meta','get','s'), partes=await leer('audio','getAll');
  if(!m||!partes.length||estado!=='idle'||chunks.length)return;
- ({ms,mime,guardado}=m);cortes=new Set(m.cortes);chunks=partes.map(p=>new Blob([p],{type:mime}));
+ ({ms,mime,guardado}=m);sr=m.sr||sr;frags=m.frags||0;
+ vas=(await leer('meta','getAll',IDBKeyRange.bound(0,1e9))).map(b=>new Int16Array(b));cortes=new Set(m.cortes);chunks=partes.map(p=>new Blob([p],{type:mime}));
  preparar();pintar();botones();msg('Última sesión recuperada.');
 }).catch(()=>msg('No se pudo recuperar la sesión anterior.'));
 </script>
