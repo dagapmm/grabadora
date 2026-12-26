@@ -68,7 +68,7 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
 <script>
 const $=id=>document.getElementById(id), audio=$('audio');
 let rec,stream,ctx,timer,lock,db,blob,url,chunks=[],estado='idle';
-let proc,fuente,sr=48000,pre=[],pend=[],vas=[],lote=[],activo=false,silencio=0,frags=0,nlote=0;
+let proc,fuente,monitorSilencioso,sr=48000,pre=[],pend=[],vas=[],lote=[],activo=false,silencio=0,frags=0,nlote=0;
 let modo='o',blobV,urlV,gO=false,gV=false;
 let ms=0,ultimo=0,cortes=new Set(),guardado=true,mime='',falloDB=false;
 
@@ -149,7 +149,8 @@ async function grabar(){
  estado='pidiendo';botones();audio.pause();
  try{
   const AC=window.AudioContext||window.webkitAudioContext;
-  ctx=new AC();ctx.resume();
+  ctx=new AC();
+  await ctx.resume();
   stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
   mime=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
   rec=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:128000}:{});
@@ -161,7 +162,13 @@ async function grabar(){
   fuente=ctx.createMediaStreamSource(stream);
   proc=ctx.createScriptProcessor(2048,1,1);
   proc.onaudioprocess=e=>analizar(e.inputBuffer.getChannelData(0));
-  fuente.connect(proc);proc.connect(ctx.destination); // salida muda
+  // Safari necesita que el procesador esté conectado a la salida para seguir procesando.
+  // La ganancia cero evita escuchar el micrófono por las bocinas y evita realimentación.
+  monitorSilencioso=ctx.createGain();
+  monitorSilencioso.gain.value=0;
+  fuente.connect(proc);
+  proc.connect(monitorSilencioso);
+  monitorSilencioso.connect(ctx.destination);
   $('lista').textContent='';
   if(db){const t=db.transaction(['audio','meta'],'readwrite');t.objectStore('audio').clear();t.objectStore('meta').clear()}
   rec.ondataavailable=async e=>{
@@ -205,7 +212,11 @@ function analizar(x){
  const db=20*Math.log10(Math.sqrt(suma/x.length)+1e-9);
  const pcm=Int16Array.from(x,v=>Math.max(-1,Math.min(1,v))*32767);
  const margen=Math.ceil(.5*sr/x.length); // medio segundo
- if(db>+$('sens').value){
+ const umbral=+$('sens').value;
+ // Histéresis: una vez abierto el fragmento, tolera pequeñas caídas de volumen
+ // para evitar que una voz se divida en muchos fragmentos diminutos.
+ const haySonido=db>(activo?umbral-4:umbral);
+ if(haySonido){
   if(!activo){activo=true;frags++;anadir(pre);pre=[]}
   anadir([...pend,pcm]);pend=[];silencio=0;
  }else if(activo){
@@ -247,7 +258,9 @@ function ponerModo(m){
  audio.pause();
  modo=m==='v'&&blobV?'v':'o';
  audio.src=modo==='v'?urlV:url;
+ audio.load();
  $('tiempo').textContent=hms(ms/1000);
+ msg(modo==='v'?'Modo VAS: reproduciendo únicamente los fragmentos detectados, unidos.':'Modo original: reproduciendo toda la grabación, incluidos los silencios.');
  botones();
 }
 
