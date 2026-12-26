@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Grabadora DR-60</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{background:#17191c;color:#1d2024;font:15px -apple-system,Helvetica,sans-serif;
+ padding:calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom))}
+main{max-width:400px;margin:auto;padding:16px;border-radius:22px 22px 48px 48px;
+ background:linear-gradient(105deg,#d8dbdd,#a7acb1 45%,#c6c9cc 70%,#8d9297);border:1px solid #eee;box-shadow:inset 0 -6px 12px #0004}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+h1{font-size:23px;font-style:italic;letter-spacing:-.5px}
+header span{font-size:12px;font-weight:700}
+#led{display:inline-block;width:12px;height:12px;border-radius:50%;background:#591c1c;margin-right:6px;vertical-align:-1px}
+.on #led{background:#ff3b30;box-shadow:0 0 10px #ff3b30}
+#lcd{background:#14201a;color:#a8e6b0;border:7px solid #34383d;border-radius:10px;padding:10px;font-family:"Courier New",monospace;font-weight:700}
+.fila{display:flex;justify-content:space-between}
+#tiempo{font-size:44px;text-align:center;letter-spacing:2px;margin:6px 0}
+#vu{height:10px;background:#23362a}
+#nivel{height:100%;width:0;background:#a8e6b0}
+#msg{font-size:13px;margin-top:8px;min-height:34px}
+.botones{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
+button{font:700 16px -apple-system,sans-serif;color:#eee;background:linear-gradient(#50555b,#25282c);border:1px solid #111;border-radius:12px;min-height:56px;box-shadow:0 5px 0 #111;touch-action:manipulation}
+button:active:enabled{transform:translateY(4px);box-shadow:0 1px 0 #111}
+button:disabled{opacity:.4}
+#rec{background:linear-gradient(#d9372e,#8f1610)}
+#lista{list-style:none;background:#14201a;border-radius:10px;max-height:240px;overflow:auto;font:700 14px "Courier New",monospace}
+#lista button{display:flex;justify-content:space-between;width:100%;min-height:44px;background:none;color:#a8e6b0;border:0;border-bottom:1px solid #2b4234;border-radius:0;box-shadow:none;padding:0 10px;align-items:center;opacity:1;font:inherit}
+#lista button.act{background:#2d5139}
+p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
+</style>
+</head>
+<body>
+<main id="app">
+ <header><h1>DR-60</h1><span><i id="led"></i>Grabador digital IC</span></header>
+ <section id="lcd">
+  <div class="fila"><span id="estado">LISTO</span><span id="bloque">INT 000</span></div>
+  <div id="tiempo">00:00:00</div>
+  <div id="vu"><div id="nivel"></div></div>
+  <div id="msg" role="status">Pulsa Grabar y permite el micrófono.</div>
+ </section>
+ <div class="botones">
+  <button id="rec">● Grabar</button>
+  <button id="stop" disabled>■ Detener</button>
+  <button id="play" disabled>▶ Reproducir</button>
+  <button id="save" disabled>⤓ Guardar audio</button>
+ </div>
+ <ol id="lista" aria-label="Intervalos de 10 segundos"></ol>
+ <p class="nota">Mantén la pantalla encendida y Safari en primer plano: iOS puede cortar el micrófono al bloquear el iPhone, cambiar de app o recibir una llamada. Activa el modo de concentración antes de grabar.</p>
+</main>
+<audio id="audio" playsinline preload="auto"></audio>
+<script>
+const $=id=>document.getElementById(id), audio=$('audio');
+let rec,stream,ctx,timer,lock,db,blob,url,chunks=[],estado='idle';
+let ms=0,ultimo=0,cortes=new Set(),guardado=true,mime='',falloDB=false;
+
+const msg=t=>$('msg').textContent=t;
+const dos=n=>String(n).padStart(2,'0');
+const hms=s=>`${dos(s/3600|0)}:${dos(s/60%60|0)}:${dos(s%60|0)}`;
+const num=i=>String(i+1).padStart(3,'0');
+
+/* Copia de seguridad local (IndexedDB) */
+const abrir=new Promise(ok=>{
+ try{
+  const r=indexedDB.open('dr60',1);
+  r.onupgradeneeded=()=>{r.result.createObjectStore('audio');r.result.createObjectStore('meta')};
+  r.onsuccess=()=>{db=r.result;ok()};
+  r.onerror=()=>{falloDB=true;ok()};
+ }catch(e){falloDB=true;ok()}
+});
+function escribir(almacen,valor,clave){
+ if(!db)return;
+ try{
+  const t=db.transaction(almacen,'readwrite');
+  t.objectStore(almacen).put(valor,clave);
+  t.onabort=()=>{falloDB=true;msg('Sin espacio para la copia de seguridad. Detén y guarda el audio.')};
+ }catch(e){falloDB=true}
+}
+const leer=(a,m,k)=>new Promise((ok,no)=>{const r=db.transaction(a).objectStore(a)[m](k);r.onsuccess=()=>ok(r.result);r.onerror=no});
+const meta=()=>escribir('meta',{ms,mime,cortes:[...cortes],guardado},'s');
+
+function botones(){
+ const g=estado==='rec', libre=estado==='idle';
+ $('rec').disabled=!libre;
+ $('stop').disabled=!g;
+ $('play').disabled=$('save').disabled=!libre||!blob;
+ $('app').classList.toggle('on',g);
+}
+
+function pintar(){
+ const s=ms/1000, n=ms?Math.ceil(ms/10000):0;
+ $('tiempo').textContent=hms(s);
+ while($('lista').children.length<n){
+  const i=$('lista').children.length, li=document.createElement('li'), b=document.createElement('button');
+  b.onclick=()=>saltar(i);
+  li.append(b);$('lista').append(li);
+  if(estado==='rec')$('lista').scrollTop=1e9;
+ }
+ [...$('lista').children].forEach((li,i)=>{
+  const t=`Intervalo ${num(i)}${cortes.has(i)?' ⚠':''}|${hms(i*10)} – ${hms(Math.min((i+1)*10,s))}`;
+  const b=li.firstChild;
+  if(b.dataset.t!==t){b.dataset.t=t;b.innerHTML=t.split('|').map(x=>`<span>${x}</span>`).join('')}
+ });
+ if(estado==='rec')$('bloque').textContent='INT '+num(Math.max(n-1,0));
+}
+
+function avanzar(){
+ const ahora=Date.now();
+ if(rec&&rec.state==='recording')ms+=ahora-ultimo;
+ ultimo=ahora;
+}
+function corte(texto){
+ if(estado!=='rec')return;
+ cortes.add(ms/10000|0);
+ msg('⚠ '+texto);meta();
+}
+
+async function despierto(){
+ try{lock=await navigator.wakeLock.request('screen')}
+ catch(e){msg('No pude mantener la pantalla encendida. Desactiva el bloqueo automático en Ajustes.')}
+}
+
+async function grabar(){
+ if(estado!=='idle')return;
+ if(!window.isSecureContext)return msg('El micrófono solo funciona en una dirección HTTPS.');
+ if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)return msg('Navegador no compatible. Actualiza iOS y abre la página en Safari.');
+ if(!guardado&&!confirm('La sesión anterior no se ha guardado y se borrará. ¿Continuar?'))return;
+ estado='pidiendo';botones();audio.pause();
+ try{
+  const AC=window.AudioContext||window.webkitAudioContext;
+  ctx=new AC();ctx.resume();
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  mime=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
+  rec=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:128000}:{});
+  await abrir;
+  chunks=[];cortes=new Set();ms=0;blob=null;guardado=false;
+  $('lista').textContent='';
+  if(db){const t=db.transaction(['audio','meta'],'readwrite');t.objectStore('audio').clear();t.objectStore('meta').clear()}
+  rec.ondataavailable=async e=>{
+   if(!e.data.size)return;
+   mime=e.data.type||mime;
+   const i=chunks.push(e.data)-1;
+   escribir('audio',await e.data.arrayBuffer(),i);
+  };
+  rec.onstop=terminar;
+  rec.onerror=()=>{corte('Error de grabación.');detener()};
+  const pista=stream.getAudioTracks()[0];
+  pista.onmute=()=>corte('iOS silenció el micrófono. Puede faltar audio.');
+  pista.onunmute=()=>msg('El micrófono ha vuelto. Revisa los intervalos con ⚠.');
+  pista.onended=()=>{corte('iOS cerró el micrófono.');detener()};
+  rec.start(1000); // una sola grabación; los intervalos son solo marcas
+  estado='rec';ultimo=Date.now();botones();
+  $('estado').textContent='● GRABANDO';
+  msg(falloDB?'Grabando sin copia de seguridad. No cierres la página.':'Grabando. No bloquees el iPhone.');
+  medir();despierto();
+  let vueltas=0;
+  timer=setInterval(()=>{avanzar();pintar();if(++vueltas%10===0)meta()},100);
+ }catch(e){
+  stream?.getTracks().forEach(t=>t.stop());ctx?.close();
+  estado='idle';botones();
+  msg(e.name==='NotAllowedError'?'Permiso denegado. En Safari, toca el menú de la barra de direcciones > Ajustes del sitio web > Micrófono > Permitir.'
+   :e.name==='NotFoundError'?'No se encontró ningún micrófono.'
+   :e.name==='NotReadableError'?'El micrófono está ocupado. Cierra llamadas u otras apps.'
+   :'No se pudo grabar: '+e.message);
+ }
+}
+
+function medir(){
+ const an=ctx.createAnalyser();an.fftSize=1024;
+ ctx.createMediaStreamSource(stream).connect(an); // no se conecta a los altavoces
+ const d=new Uint8Array(an.fftSize);
+ (function f(){
+  if(estado!=='rec'){$('nivel').style.width=0;return}
+  an.getByteTimeDomainData(d);
+  let p=0;for(const v of d)p=Math.max(p,Math.abs(v-128));
+  $('nivel').style.width=Math.min(100,p/128*140)+'%';
+  requestAnimationFrame(f);
+ })();
+}
+
+function detener(){
+ if(estado!=='rec')return;
+ avanzar();clearInterval(timer);
+ estado='cerrando';botones();
+ if(rec.state!=='inactive')rec.stop();else setTimeout(terminar,500);
+}
+function preparar(){
+ blob=new Blob(chunks,{type:mime||'audio/mp4'});
+ if(url)URL.revokeObjectURL(url);
+ url=URL.createObjectURL(blob);audio.src=url;
+}
+function terminar(){
+ if(estado==='idle')return;
+ if(estado==='rec'){avanzar();clearInterval(timer)}
+ estado='idle';
+ stream.getTracks().forEach(t=>t.stop());ctx.close();lock?.release().catch(()=>{});
+ if(chunks.length){preparar();msg('Sesión lista. Guarda el audio para conservarlo.')}
+ else msg('No se capturó audio.');
+ $('estado').textContent='LISTO';
+ botones();pintar();meta();
+}
+
+function reproducir(){
+ if(audio.paused)audio.play().catch(()=>msg('No se pudo reproducir. Guarda el audio y ábrelo en Archivos.'));
+ else audio.pause();
+}
+function saltar(i){
+ if(estado!=='idle'||!blob)return;
+ audio.currentTime=i*10;reproducir();if(audio.paused)audio.play();
+}
+audio.onplay=()=>{$('play').textContent='❚❚ Pausa';$('estado').textContent='▶ PLAY'};
+audio.onpause=()=>{$('play').textContent='▶ Reproducir';$('estado').textContent='LISTO'};
+audio.ontimeupdate=()=>{
+ if(estado!=='idle')return;
+ const i=audio.currentTime/10|0;
+ $('tiempo').textContent=hms(audio.currentTime);$('bloque').textContent='INT '+num(i);
+ [...$('lista').children].forEach((li,j)=>li.firstChild.classList.toggle('act',i===j));
+};
+
+async function guardar(){
+ const nombre=`sesion-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.${mime.includes('webm')?'webm':'m4a'}`;
+ const archivo=new File([blob],nombre,{type:blob.type});
+ try{
+  if(navigator.canShare?.({files:[archivo]}))await navigator.share({files:[archivo]});
+  else{const a=document.createElement('a');a.href=url;a.download=nombre;a.click()}
+  guardado=true;meta();
+ }catch(e){if(e.name!=='AbortError')msg('No se pudo guardar: '+e.message)}
+}
+
+$('rec').onclick=grabar;$('stop').onclick=detener;$('play').onclick=reproducir;$('save').onclick=guardar;
+document.addEventListener('visibilitychange',()=>{
+ if(estado!=='rec')return;
+ avanzar();
+ if(document.hidden){corte('La app pasó a segundo plano. Puede faltar audio.');try{rec.requestData()}catch(e){}}
+ else despierto();
+});
+addEventListener('beforeunload',e=>{if(estado==='rec'||!guardado)e.preventDefault()});
+
+/* Recuperar la última sesión */
+abrir.then(async()=>{
+ if(!db)return;
+ const m=await leer('meta','get','s'), partes=await leer('audio','getAll');
+ if(!m||!partes.length||estado!=='idle'||chunks.length)return;
+ ({ms,mime,guardado}=m);cortes=new Set(m.cortes);chunks=partes.map(p=>new Blob([p],{type:mime}));
+ preparar();pintar();botones();msg('Última sesión recuperada.');
+}).catch(()=>msg('No se pudo recuperar la sesión anterior.'));
+</script>
+</body>
+</html>
