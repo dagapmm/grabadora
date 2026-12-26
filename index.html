@@ -50,7 +50,7 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
   <div id="msg" role="status">Pulsa Grabar y permite el micrófono.</div>
  </section>
  <div class="aj">
-  <label>Sensibilidad VAS<select id="sens"><option value="-24">1 (baja)</option><option value="-32">2</option><option value="-40" selected>3</option><option value="-48">4</option><option value="-56">5 (alta)</option></select></label>
+  <label>Sensibilidad VAS<select id="sens"><option value="-42">1 (baja)</option><option value="-49">2</option><option value="-56">3</option><option value="-63" selected>4</option><option value="-70">5 (alta)</option></select></label>
   <label>Silencio para cerrar<select id="espera"><option value="0.5">0,5 s</option><option value="1" selected>1 s</option><option value="2">2 s</option><option value="3">3 s</option></select></label>
  </div>
  <div class="botones">
@@ -67,7 +67,7 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
 const $=id=>document.getElementById(id), audio=$('audio');
 let stream=null,ctx=null,source=null,processor=null,silentGain=null,lock=null;
 let state='idle', timer=null, startedAt=0, elapsed=0;
-let pre=[], current=[], fragments=[], active=false, silence=0, fragmentCount=0;
+let pre=[], current=[], trailingSilence=[], fragments=[], active=false, silence=0, fragmentCount=0;
 let playbackBlob=null, playbackUrl=null, sampleRate=48000, lastDb=-90;
 
 const msg=t=>$('msg').textContent=t;
@@ -100,53 +100,60 @@ function pcm16(float32){
 function appendSamples(target, block){
  if(block && block.length)target.push(block);
 }
+function appendTail(target, blocks, seconds){
+ const wanted=Math.round(sampleRate*seconds);
+ let total=0;
+ for(let i=blocks.length-1;i>=0 && total<wanted;i--){
+  target.unshift(blocks[i]);
+  total+=blocks[i].length;
+ }
+}
 function closeFragment(){
  if(!active)return;
- const tailSamples=Math.round(sampleRate*0.25);
- let kept=0;
- for(const b of current){
-  if(kept>=tailSamples)break;
-  fragments.push(b);
-  kept+=b.length;
- }
+ // Preserve the complete detected sound, plus only a short natural tail.
+ appendTail(current,trailingSilence,0.18);
+ fragments.push(...current);
  current=[];
+ trailingSilence=[];
  active=false;
  silence=0;
  fragmentCount++;
  $('frags').textContent='FRAG '+String(fragmentCount).padStart(3,'0');
  $('bloque').textContent='VAS '+String(fragmentCount).padStart(3,'0');
- msg('Fragmento '+fragmentCount+' guardado. El micrófono sigue escuchando.');
+ msg('Fragmento '+fragmentCount+' guardado completo. El micrófono sigue escuchando.');
 }
 function analyse(floatData){
  if(state!=='recording')return;
- let mean=0;
- for(let i=0;i<floatData.length;i++)mean+=floatData[i];
- mean/=floatData.length;
  let energy=0;
- for(let i=0;i<floatData.length;i++)energy+=(floatData[i]-mean)**2;
- const db=20*Math.log10(Math.sqrt(energy/floatData.length)+1e-9);
+ for(let i=0;i<floatData.length;i++)energy+=floatData[i]*floatData[i];
+ const rms=Math.sqrt(energy/floatData.length);
+ const db=20*Math.log10(rms+1e-9);
  lastDb=db;setLevel(db);
  const block=pcm16(floatData);
  const threshold=Number($('sens').value);
  const closeAfter=Number($('espera').value);
- // Hysteresis helps keep one spoken phrase together despite small volume dips.
- const detected=db>(active?threshold-4:threshold);
+ const detected=db>(active?threshold-5:threshold);
 
  if(detected){
   if(!active){
    active=true;
    current=pre.slice();
    pre=[];
+  }else if(trailingSilence.length){
+   current.push(...trailingSilence);
+   trailingSilence=[];
   }
-  appendSamples(current,block);
+  current.push(block);
   silence=0;
  }else if(active){
-  appendSamples(current,block);
+  // Hold silence temporarily. If sound returns, keep the gap; if not,
+  // retain only a short tail when the silence timeout is reached.
+  trailingSilence.push(block);
   silence+=floatData.length/sampleRate;
   if(silence>=closeAfter)closeFragment();
  }else{
   pre.push(block);
-  const maxPre=Math.ceil(sampleRate*0.35/floatData.length);
+  const maxPre=Math.max(1,Math.ceil(sampleRate*0.30/floatData.length));
   while(pre.length>maxPre)pre.shift();
  }
  $('frags').textContent='FRAG '+String(fragmentCount+(active?1:0)).padStart(3,'0');
@@ -191,7 +198,7 @@ async function startRecording(){
   processor.connect(silentGain);
   silentGain.connect(ctx.destination);
 
-  pre=[];current=[];fragments=[];active=false;silence=0;fragmentCount=0;
+  pre=[];current=[];trailingSilence=[];fragments=[];active=false;silence=0;fragmentCount=0;
   elapsed=0;startedAt=Date.now();playbackBlob=null;
   if(playbackUrl){URL.revokeObjectURL(playbackUrl);playbackUrl=null}
   $('frags').textContent='FRAG 000';$('tiempo').textContent='00:00:00';
@@ -234,7 +241,7 @@ async function stopRecording(){
   audio.src=playbackUrl;audio.load();
   msg(`${fragmentCount} fragmento(s) detectado(s). Ya puedes reproducir el audio VAS.`);
  }else{
-  msg('No se detectaron sonidos. Prueba una sensibilidad más alta (4 o 5) y vuelve a grabar.');
+  msg('No se detectaron sonidos. Prueba sensibilidad 5 (alta), acerca el iPhone a tu voz y vuelve a grabar.');
  }
 }
 async function playAudio(){
