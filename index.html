@@ -41,7 +41,7 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
 </head>
 <body>
 <main id="app">
- <header><h1>DR-60</h1><span><i id="led"></i>Grabador digital IC</span></header>
+ <header><h1>DR-60</h1><span><i id="led"></i>Grabadora con activación por sonido</span></header>
  <section id="lcd">
   <div class="fila"><span id="estado">LISTO</span><span id="bloque">INT 000</span></div>
   <div id="tiempo">00:00:00</div>
@@ -54,296 +54,221 @@ p.nota{font-size:12px;margin:12px 6px 4px;line-height:1.4}
   <label>Silencio para cerrar<select id="espera"><option value="0.5">0,5 s</option><option value="1" selected>1 s</option><option value="2">2 s</option><option value="3">3 s</option></select></label>
  </div>
  <div class="botones">
-  <button id="mo" class="sel">Audio original</button>
-  <button id="mv" disabled>Audio VAS</button>
   <button id="rec">● Grabar</button>
   <button id="stop" disabled>■ Detener</button>
-  <button id="play" disabled>▶ Reproducir</button>
-  <button id="save" disabled>⤓ Guardar audio</button>
+  <button id="play" disabled>▶ Reproducir VAS</button>
+  <button id="save" disabled>⤓ Guardar audio VAS</button>
  </div>
- <ol id="lista" aria-label="Intervalos de 10 segundos"></ol>
- <p class="nota">Mantén la pantalla encendida y Safari en primer plano: iOS puede cortar el micrófono al bloquear el iPhone, cambiar de app o recibir una llamada. Activa el modo de concentración antes de grabar.</p>
+ <p class="nota">VAS: guarda automáticamente los sonidos que superan el nivel de sensibilidad y los reproduce seguidos. Tú decides cuándo hacer cada pregunta y cuánto esperar.</p>
+ <p class="nota">Mantén la pantalla encendida y Safari en primer plano: iOS puede cortar el micrófono al bloquear el iPhone, cambiar de app o recibir una llamada. Tú decides cuánto esperar entre preguntas; la grabadora no usa intervalos fijos de 10 segundos.</p>
 </main>
 <audio id="audio" playsinline preload="auto"></audio>
 <script>
 const $=id=>document.getElementById(id), audio=$('audio');
-let rec,stream,ctx,timer,lock,db,blob,url,chunks=[],estado='idle';
-let proc,fuente,monitorSilencioso,sr=48000,pre=[],pend=[],vas=[],lote=[],activo=false,silencio=0,frags=0,nlote=0;
-let modo='o',blobV,urlV,gO=false,gV=false;
-let ms=0,ultimo=0,cortes=new Set(),guardado=true,mime='',falloDB=false;
+let stream=null,ctx=null,source=null,processor=null,silentGain=null,lock=null;
+let state='idle', timer=null, startedAt=0, elapsed=0;
+let pre=[], current=[], fragments=[], active=false, silence=0, fragmentCount=0;
+let playbackBlob=null, playbackUrl=null, sampleRate=48000, lastDb=-90;
 
 const msg=t=>$('msg').textContent=t;
-const dos=n=>String(n).padStart(2,'0');
-const hms=s=>`${dos(s/3600|0)}:${dos(s/60%60|0)}:${dos(s%60|0)}`;
-const num=i=>String(i+1).padStart(3,'0');
-
-/* Copia de seguridad local (IndexedDB) */
-const abrir=new Promise(ok=>{
- try{
-  const r=indexedDB.open('dr60',1);
-  r.onupgradeneeded=()=>{r.result.createObjectStore('audio');r.result.createObjectStore('meta')};
-  r.onsuccess=()=>{db=r.result;ok()};
-  r.onerror=()=>{falloDB=true;ok()};
- }catch(e){falloDB=true;ok()}
-});
-function escribir(almacen,valor,clave){
- if(!db)return;
- try{
-  const t=db.transaction(almacen,'readwrite');
-  t.objectStore(almacen).put(valor,clave);
-  t.onabort=()=>{falloDB=true;msg('Sin espacio para la copia de seguridad. Detén y guarda el audio.')};
- }catch(e){falloDB=true}
+const pad=n=>String(n).padStart(2,'0');
+const hms=s=>`${pad(Math.floor(s/3600))}:${pad(Math.floor(s/60)%60)}:${pad(Math.floor(s)%60)}`;
+function buttons(){
+ const recording=state==='recording', idle=state==='idle';
+ $('rec').disabled=!idle;
+ $('stop').disabled=!recording;
+ $('play').disabled=!idle||!playbackBlob;
+ $('save').disabled=!idle||!playbackBlob;
+ $('app').classList.toggle('on',recording);
 }
-const leer=(a,m,k)=>new Promise((ok,no)=>{const r=db.transaction(a).objectStore(a)[m](k);r.onsuccess=()=>ok(r.result);r.onerror=no});
-const meta=()=>escribir('meta',{ms,mime,cortes:[...cortes],guardado,sr,frags},'s');
-
-function botones(){
- const g=estado==='rec', libre=estado==='idle';
- $('rec').disabled=!libre;
- $('stop').disabled=!g;
- $('play').disabled=$('save').disabled=$('mo').disabled=!libre||!blob;
- $('mv').disabled=!libre||!blobV;
- $('mo').classList.toggle('sel',modo==='o');$('mv').classList.toggle('sel',modo==='v');
- $('lista').hidden=modo==='v';
- $('app').classList.toggle('on',g);
+function setLevel(db){
+ const pct=Math.max(0,Math.min(100,(db+70)/70*100));
+ $('nivel').style.width=pct+'%';
+ $('db').textContent=Math.round(db)+' dB';
 }
-
-function pintar(){
- const s=ms/1000, n=ms?Math.ceil(ms/10000):0;
- $('tiempo').textContent=hms(s);
- while($('lista').children.length<n){
-  const i=$('lista').children.length, li=document.createElement('li'), b=document.createElement('button');
-  b.onclick=()=>saltar(i);
-  li.append(b);$('lista').append(li);
-  if(estado==='rec')$('lista').scrollTop=1e9;
+async function keepAwake(){
+ try{lock=await navigator.wakeLock?.request('screen')}catch(e){}
+}
+function pcm16(float32){
+ const out=new Int16Array(float32.length);
+ for(let i=0;i<float32.length;i++){
+  const v=Math.max(-1,Math.min(1,float32[i]));
+  out[i]=v<0?v*32768:v*32767;
  }
- [...$('lista').children].forEach((li,i)=>{
-  const t=`Intervalo ${num(i)}${cortes.has(i)?' ⚠':''}|${hms(i*10)} – ${hms(Math.min((i+1)*10,s))}`;
-  const b=li.firstChild;
-  if(b.dataset.t!==t){b.dataset.t=t;b.innerHTML=t.split('|').map(x=>`<span>${x}</span>`).join('')}
- });
- if(estado==='rec')$('bloque').textContent='INT '+num(Math.max(n-1,0));
+ return out;
 }
-
-function avanzar(){
- const ahora=Date.now();
- if(rec&&rec.state==='recording')ms+=ahora-ultimo;
- ultimo=ahora;
+function appendSamples(target, block){
+ if(block && block.length)target.push(block);
 }
-function corte(texto){
- if(estado!=='rec')return;
- cortes.add(ms/10000|0);
- msg('⚠ '+texto);meta();
-}
-
-async function despierto(){
- try{lock=await navigator.wakeLock.request('screen')}
- catch(e){msg('No pude mantener la pantalla encendida. Desactiva el bloqueo automático en Ajustes.')}
-}
-
-async function grabar(){
- if(estado!=='idle')return;
- if(!window.isSecureContext)return msg('El micrófono solo funciona en una dirección HTTPS.');
- if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)return msg('Navegador no compatible. Actualiza iOS y abre la página en Safari.');
- if(!guardado&&!confirm('La sesión anterior no se ha guardado y se borrará. ¿Continuar?'))return;
- estado='pidiendo';botones();audio.pause();
- try{
-  const AC=window.AudioContext||window.webkitAudioContext;
-  ctx=new AC();
-  await ctx.resume();
-  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
-  mime=['audio/mp4','audio/webm;codecs=opus','audio/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
-  rec=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:128000}:{});
-  await abrir;
-  chunks=[];cortes=new Set();ms=0;blob=blobV=null;guardado=gO=gV=false;
-  pre=[];pend=[];vas=[];lote=[];activo=false;silencio=0;frags=0;nlote=0;modo='o';
-  audio.removeAttribute('src');$('frags').textContent='FRAG 000';
-  sr=ctx.sampleRate;
-  fuente=ctx.createMediaStreamSource(stream);
-  proc=ctx.createScriptProcessor(2048,1,1);
-  proc.onaudioprocess=e=>analizar(e.inputBuffer.getChannelData(0));
-  // Safari necesita que el procesador esté conectado a la salida para seguir procesando.
-  // La ganancia cero evita escuchar el micrófono por las bocinas y evita realimentación.
-  monitorSilencioso=ctx.createGain();
-  monitorSilencioso.gain.value=0;
-  fuente.connect(proc);
-  proc.connect(monitorSilencioso);
-  monitorSilencioso.connect(ctx.destination);
-  $('lista').textContent='';
-  if(db){const t=db.transaction(['audio','meta'],'readwrite');t.objectStore('audio').clear();t.objectStore('meta').clear()}
-  rec.ondataavailable=async e=>{
-   if(!e.data.size)return;
-   mime=e.data.type||mime;
-   const i=chunks.push(e.data)-1;
-   escribir('audio',await e.data.arrayBuffer(),i);
-  };
-  rec.onstop=terminar;
-  rec.onerror=()=>{corte('Error de grabación.');detener()};
-  const pista=stream.getAudioTracks()[0];
-  pista.onmute=()=>corte('iOS silenció el micrófono. Puede faltar audio.');
-  pista.onunmute=()=>msg('El micrófono ha vuelto. Revisa los intervalos con ⚠.');
-  pista.onended=()=>{corte('iOS cerró el micrófono.');detener()};
-  rec.start(1000); // una sola grabación; los intervalos son solo marcas
-  estado='rec';ultimo=Date.now();botones();
-  $('estado').textContent='● GRABANDO';
-  msg(falloDB?'Grabando sin copia de seguridad. No cierres la página.':'Grabando. No bloquees el iPhone.');
-  despierto();
-  let vueltas=0;
-  timer=setInterval(()=>{avanzar();pintar();if(++vueltas%10===0)meta()},100);
- }catch(e){
-  stream?.getTracks().forEach(t=>t.stop());ctx?.close();
-  estado='idle';botones();
-  msg(e.name==='NotAllowedError'?'Permiso denegado. En Safari, toca el menú de la barra de direcciones > Ajustes del sitio web > Micrófono > Permitir.'
-   :e.name==='NotFoundError'?'No se encontró ningún micrófono.'
-   :e.name==='NotReadableError'?'El micrófono está ocupado. Cierra llamadas u otras apps.'
-   :'No se pudo grabar: '+e.message);
+function closeFragment(){
+ if(!active)return;
+ const tailSamples=Math.round(sampleRate*0.25);
+ let kept=0;
+ for(const b of current){
+  if(kept>=tailSamples)break;
+  fragments.push(b);
+  kept+=b.length;
  }
+ current=[];
+ active=false;
+ silence=0;
+ fragmentCount++;
+ $('frags').textContent='FRAG '+String(fragmentCount).padStart(3,'0');
+ $('bloque').textContent='VAS '+String(fragmentCount).padStart(3,'0');
+ msg('Fragmento '+fragmentCount+' guardado. El micrófono sigue escuchando.');
 }
+function analyse(floatData){
+ if(state!=='recording')return;
+ let mean=0;
+ for(let i=0;i<floatData.length;i++)mean+=floatData[i];
+ mean/=floatData.length;
+ let energy=0;
+ for(let i=0;i<floatData.length;i++)energy+=(floatData[i]-mean)**2;
+ const db=20*Math.log10(Math.sqrt(energy/floatData.length)+1e-9);
+ lastDb=db;setLevel(db);
+ const block=pcm16(floatData);
+ const threshold=Number($('sens').value);
+ const closeAfter=Number($('espera').value);
+ // Hysteresis helps keep one spoken phrase together despite small volume dips.
+ const detected=db>(active?threshold-4:threshold);
 
-/* VAS: analiza bloques de unas centésimas y guarda solo los que tienen sonido */
-const pct=d=>Math.max(0,Math.min(100,(d+70)/70*100));
-const marcar=()=>$('marca').style.left=pct(+$('sens').value)+'%';
-function analizar(x){
- if(estado!=='rec')return;
- let media=0,suma=0;
- for(const v of x)media+=v;
- media/=x.length;
- for(const v of x)suma+=(v-media)**2;
- const db=20*Math.log10(Math.sqrt(suma/x.length)+1e-9);
- const pcm=Int16Array.from(x,v=>Math.max(-1,Math.min(1,v))*32767);
- const margen=Math.ceil(.5*sr/x.length); // medio segundo
- const umbral=+$('sens').value;
- // Histéresis: una vez abierto el fragmento, tolera pequeñas caídas de volumen
- // para evitar que una voz se divida en muchos fragmentos diminutos.
- const haySonido=db>(activo?umbral-4:umbral);
- if(haySonido){
-  if(!activo){activo=true;frags++;anadir(pre);pre=[]}
-  anadir([...pend,pcm]);pend=[];silencio=0;
- }else if(activo){
-  pend.push(pcm);silencio+=x.length/sr;
-  if(silencio>=+$('espera').value)cerrar();
+ if(detected){
+  if(!active){
+   active=true;
+   current=pre.slice();
+   pre=[];
+  }
+  appendSamples(current,block);
+  silence=0;
+ }else if(active){
+  appendSamples(current,block);
+  silence+=floatData.length/sampleRate;
+  if(silence>=closeAfter)closeFragment();
  }else{
-  pre.push(pcm);if(pre.length>margen)pre.shift();
+  pre.push(block);
+  const maxPre=Math.ceil(sampleRate*0.35/floatData.length);
+  while(pre.length>maxPre)pre.shift();
  }
- $('nivel').style.width=pct(db)+'%';
- $('db').textContent=Math.max(-90,Math.round(db))+' dB';
- $('frags').textContent=(activo?'● ':'')+'FRAG '+String(frags).padStart(3,'0');
+ $('frags').textContent='FRAG '+String(fragmentCount+(active?1:0)).padStart(3,'0');
 }
-function anadir(b){vas.push(...b);lote.push(...b);if(lote.length>=24)volcar()}
-function cerrar(){
- if(activo){
-  const margen=Math.ceil(.5*sr/2048);
-  anadir(pend.slice(0,margen));
-  pre=pend.slice(margen).slice(-margen);
-  pend=[];activo=false;silencio=0;
+function makeWav(blocks){
+ const total=blocks.reduce((sum,b)=>sum+b.length,0);
+ const dataBytes=total*2;
+ const buffer=new ArrayBuffer(44+dataBytes);
+ const view=new DataView(buffer);
+ const write=(offset,text)=>{for(let i=0;i<text.length;i++)view.setUint8(offset+i,text.charCodeAt(i))};
+ write(0,'RIFF');view.setUint32(4,36+dataBytes,true);write(8,'WAVE');
+ write(12,'fmt ');view.setUint32(16,16,true);view.setUint16(20,1,true);
+ view.setUint16(22,1,true);view.setUint32(24,sampleRate,true);
+ view.setUint32(28,sampleRate*2,true);view.setUint16(32,2,true);
+ view.setUint16(34,16,true);write(36,'data');view.setUint32(40,dataBytes,true);
+ let offset=44;
+ for(const block of blocks){
+  for(let i=0;i<block.length;i++,offset+=2)view.setInt16(offset,block[i],true);
  }
- volcar();
+ return new Blob([buffer],{type:'audio/wav'});
 }
-function volcar(){
- if(!lote.length)return;
- const t=new Int16Array(lote.reduce((n,b)=>n+b.length,0));
- let p=0;for(const b of lote){t.set(b,p);p+=b.length}
- lote=[];escribir('meta',t.buffer,nlote++);
-}
-function wav(partes){
- const n=partes.reduce((t,b)=>t+b.byteLength,0), h=new DataView(new ArrayBuffer(44));
- const txt=(p,t)=>[...t].forEach((c,i)=>h.setUint8(p+i,c.charCodeAt(0)));
- txt(0,'RIFF');h.setUint32(4,36+n,true);txt(8,'WAVEfmt ');
- h.setUint32(16,16,true);h.setUint16(20,1,true);h.setUint16(22,1,true);
- h.setUint32(24,sr,true);h.setUint32(28,sr*2,true);h.setUint16(32,2,true);h.setUint16(34,16,true);
- txt(36,'data');h.setUint32(40,n,true);
- return new Blob([h,...partes],{type:'audio/wav'});
-}
-function ponerModo(m){
- audio.pause();
- modo=m==='v'&&blobV?'v':'o';
- audio.src=modo==='v'?urlV:url;
- audio.load();
- $('tiempo').textContent=hms(ms/1000);
- msg(modo==='v'?'Modo VAS: reproduciendo únicamente los fragmentos detectados, unidos.':'Modo original: reproduciendo toda la grabación, incluidos los silencios.');
- botones();
-}
-
-function detener(){
- if(estado!=='rec')return;
- avanzar();clearInterval(timer);
- estado='cerrando';botones();
- if(rec.state!=='inactive')rec.stop();else setTimeout(terminar,500);
-}
-function preparar(){
- blob=new Blob(chunks,{type:mime||'audio/mp4'});
- if(url)URL.revokeObjectURL(url);
- url=URL.createObjectURL(blob);
- if(urlV)URL.revokeObjectURL(urlV);
- blobV=vas.length?wav(vas):null;
- urlV=blobV?URL.createObjectURL(blobV):null;
- $('frags').textContent='FRAG '+String(frags).padStart(3,'0');
- ponerModo('o');
-}
-function terminar(){
- if(estado==='idle')return;
- if(estado==='rec'){avanzar();clearInterval(timer)}
- estado='idle';
- proc.onaudioprocess=null;cerrar();fuente.disconnect();proc.disconnect();
- stream.getTracks().forEach(t=>t.stop());ctx.close();lock?.release().catch(()=>{});
- if(chunks.length){preparar();msg(blobV?'Sesión lista. Guarda los dos audios.':'VAS sin fragmentos: prueba más sensibilidad. El original está disponible.')}
- else msg('No se capturó audio.');
- $('estado').textContent='LISTO';
- botones();pintar();meta();
-}
-
-function reproducir(){
- if(audio.paused)audio.play().catch(()=>msg('No se pudo reproducir. Guarda el audio y ábrelo en Archivos.'));
- else audio.pause();
-}
-function saltar(i){
- if(estado!=='idle'||!blob)return;
- if(modo!=='o')ponerModo('o');
- audio.currentTime=i*10;reproducir();if(audio.paused)audio.play();
-}
-audio.onplay=()=>{$('play').textContent='❚❚ Pausa';$('estado').textContent='▶ PLAY'};
-audio.onpause=()=>{$('play').textContent='▶ Reproducir';$('estado').textContent='LISTO'};
-audio.ontimeupdate=()=>{
- if(estado!=='idle')return;
- if(modo==='v'){$('tiempo').textContent=hms(audio.currentTime);return}
- const i=audio.currentTime/10|0;
- $('tiempo').textContent=hms(audio.currentTime);$('bloque').textContent='INT '+num(i);
- [...$('lista').children].forEach((li,j)=>li.firstChild.classList.toggle('act',i===j));
-};
-
-async function guardar(){
- const v=modo==='v', datos=v?blobV:blob;
- const ext=v?'wav':mime.includes('webm')?'webm':'m4a';
- const nombre=`${v?'vas':'original'}-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.${ext}`;
- const archivo=new File([datos],nombre,{type:datos.type});
+async function startRecording(){
+ if(state!=='idle')return;
+ if(!window.isSecureContext)return msg('El micrófono necesita una página HTTPS.');
+ if(!navigator.mediaDevices?.getUserMedia)return msg('Safari no permite acceder al micrófono en esta página.');
+ state='requesting';buttons();audio.pause();
  try{
-  if(navigator.canShare?.({files:[archivo]}))await navigator.share({files:[archivo]});
-  else{const a=document.createElement('a');a.href=v?urlV:url;a.download=nombre;a.click()}
-  if(v)gV=true;else gO=true;
-  guardado=gO&&(gV||!blobV);meta();
+  const AudioCtx=window.AudioContext||window.webkitAudioContext;
+  if(!AudioCtx)throw new Error('Este navegador no admite Web Audio.');
+  stream=await navigator.mediaDevices.getUserMedia({audio:{
+   echoCancellation:false,noiseSuppression:false,autoGainControl:false
+  }});
+  ctx=new AudioCtx();
+  await ctx.resume();
+  sampleRate=ctx.sampleRate;
+  source=ctx.createMediaStreamSource(stream);
+  processor=ctx.createScriptProcessor(2048,1,1);
+  silentGain=ctx.createGain();
+  silentGain.gain.value=0;
+  processor.onaudioprocess=e=>analyse(e.inputBuffer.getChannelData(0));
+  source.connect(processor);
+  processor.connect(silentGain);
+  silentGain.connect(ctx.destination);
+
+  pre=[];current=[];fragments=[];active=false;silence=0;fragmentCount=0;
+  elapsed=0;startedAt=Date.now();playbackBlob=null;
+  if(playbackUrl){URL.revokeObjectURL(playbackUrl);playbackUrl=null}
+  $('frags').textContent='FRAG 000';$('tiempo').textContent='00:00:00';
+  $('estado').textContent='● ESCUCHANDO';
+  state='recording';buttons();
+  msg('Escuchando. Haz tu pregunta y espera el tiempo que quieras.');
+  await keepAwake();
+  timer=setInterval(()=>{
+   elapsed=(Date.now()-startedAt)/1000;
+   $('tiempo').textContent=hms(elapsed);
+  },250);
+  const track=stream.getAudioTracks()[0];
+  track.onmute=()=>msg('iOS silenció el micrófono. Puede faltar audio.');
+  track.onended=()=>stopRecording();
+ }catch(e){
+  try{stream?.getTracks().forEach(t=>t.stop())}catch(_){}
+  try{await ctx?.close()}catch(_){}
+  stream=ctx=null;state='idle';buttons();
+  msg(e.name==='NotAllowedError'?'No se concediste permiso al micrófono. Permítelo en los ajustes del sitio de Safari.'
+   :e.name==='NotFoundError'?'No se encontró un micrófono.'
+   :'No se pudo iniciar el micrófono: '+e.message);
+ }
+}
+async function stopRecording(){
+ if(state!=='recording')return;
+ state='stopping';clearInterval(timer);
+ if(active)closeFragment();
+ if(playbackUrl)URL.revokeObjectURL(playbackUrl);
+ playbackBlob=fragments.length?makeWav(fragments):null;
+ playbackUrl=playbackBlob?URL.createObjectURL(playbackBlob):null;
+ try{processor.onaudioprocess=null;source.disconnect();processor.disconnect();silentGain.disconnect()}catch(e){}
+ try{stream?.getTracks().forEach(t=>t.stop())}catch(e){}
+ try{await ctx?.close()}catch(e){}
+ try{await lock?.release()}catch(e){}
+ stream=ctx=source=processor=silentGain=null;
+ state='idle';buttons();
+ $('estado').textContent='LISTO';
+ $('frags').textContent='FRAG '+String(fragmentCount).padStart(3,'0');
+ if(playbackBlob){
+  audio.src=playbackUrl;audio.load();
+  msg(`${fragmentCount} fragmento(s) detectado(s). Ya puedes reproducir el audio VAS.`);
+ }else{
+  msg('No se detectaron sonidos. Prueba una sensibilidad más alta (4 o 5) y vuelve a grabar.');
+ }
+}
+async function playAudio(){
+ if(!playbackBlob)return;
+ if(audio.paused){
+  try{await audio.play()}catch(e){msg('No se pudo reproducir. Intenta guardar el WAV y abrirlo en Archivos.')}
+ }else audio.pause();
+}
+async function saveAudio(){
+ if(!playbackBlob)return;
+ const file=new File([playbackBlob],`grabacion-VAS-${new Date().toISOString().replace(/[:.]/g,'-')}.wav`,{type:'audio/wav'});
+ try{
+  if(navigator.canShare?.({files:[file]}))await navigator.share({files:[file]});
+  else{
+   const a=document.createElement('a');a.href=playbackUrl;a.download=file.name;
+   document.body.appendChild(a);a.click();a.remove();
+  }
+  msg('Audio VAS listo para guardar.');
  }catch(e){if(e.name!=='AbortError')msg('No se pudo guardar: '+e.message)}
 }
-
-$('mo').onclick=()=>ponerModo('o');$('mv').onclick=()=>ponerModo('v');
-$('sens').onchange=marcar;marcar();
-$('rec').onclick=grabar;$('stop').onclick=detener;$('play').onclick=reproducir;$('save').onclick=guardar;
+$('rec').onclick=startRecording;
+$('stop').onclick=stopRecording;
+$('play').onclick=playAudio;
+$('save').onclick=saveAudio;
+$('sens').onchange=()=>{};
+audio.onplay=()=>{$('play').textContent='❚❚ Pausar';$('estado').textContent='▶ REPRODUCIENDO'};
+audio.onpause=()=>{$('play').textContent='▶ Reproducir VAS';if(state==='idle')$('estado').textContent='LISTO'};
+audio.onended=()=>{$('play').textContent='▶ Reproducir VAS';$('estado').textContent='LISTO'};
 document.addEventListener('visibilitychange',()=>{
- if(estado!=='rec')return;
- avanzar();
- if(document.hidden){corte('La app pasó a segundo plano. Puede faltar audio.');try{rec.requestData()}catch(e){}}
- else despierto();
+ if(state==='recording'&&document.hidden)msg('No cambies de aplicación ni bloquees el iPhone: iOS puede detener el micrófono.');
+ else if(state==='recording')keepAwake();
 });
-addEventListener('beforeunload',e=>{if(estado==='rec'||!guardado)e.preventDefault()});
-
-/* Recuperar la última sesión */
-abrir.then(async()=>{
- if(!db)return;
- const m=await leer('meta','get','s'), partes=await leer('audio','getAll');
- if(!m||!partes.length||estado!=='idle'||chunks.length)return;
- ({ms,mime,guardado}=m);sr=m.sr||sr;frags=m.frags||0;
- vas=(await leer('meta','getAll',IDBKeyRange.bound(0,1e9))).map(b=>new Int16Array(b));cortes=new Set(m.cortes);chunks=partes.map(p=>new Blob([p],{type:mime}));
- preparar();pintar();botones();msg('Última sesión recuperada.');
-}).catch(()=>msg('No se pudo recuperar la sesión anterior.'));
+addEventListener('beforeunload',e=>{if(state==='recording'){e.preventDefault();e.returnValue=''}});
+buttons();
 </script>
 </body>
 </html>
